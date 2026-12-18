@@ -3,8 +3,8 @@ Implementation of Codex loftia
 Quick Rule of Thumb After a Game Patch
 - If Treasure Hunt mismatches → inspect the new <script type="module" src="/_astro/..."> right below <section class="today-band"> on the homepage.
 - If Contribution Bins mismatches → inspect the script imported by the /bins module script.
+- If Daily Chests mismatches → inspect the data module imported by the /chests module script.
 """
-
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import math
 from pathlib import Path
 import struct
 import time
-from typing import Any, Callable, Literal, Mapping, TypedDict
+from typing import Any, Callable, Literal, Mapping, Sequence, TypedDict
 
 import aiohttp
 from bs4 import BeautifulSoup, Tag
@@ -26,25 +26,95 @@ from discord.utils import MISSING
 from utils.logger import get_logger
 from utils.user_agent import UserAgentManager
 
-# region Constants & Types
+
+# region Shared Constants & Helpers
 
 LOFTIA_CODEX_URL = "https://loftiacodex.com"
-BINS_URL = f"{LOFTIA_CODEX_URL}/bins"
 
 MINUTE_MS = 60_000
 HOUR_MS = 60 * MINUTE_MS
-TREASURE_HUNT_OFFSET_MINUTES = 30
-TREASURE_HUNT_DURATION_MS = 5 * MINUTE_MS
+
+LoftTopic = Literal["all", "hunt", "bins", "chests"]
+
+
+def _resolve_now_ms(now_ms: int | None) -> int:
+    """Return the given epoch millisecond timestamp or current wall-clock time."""
+    return int(time.time() * 1000) if now_ms is None else now_ms
+
+
+def _utc_from_ms(epoch_ms: int) -> datetime:
+    """Convert epoch milliseconds to a timezone-aware UTC datetime."""
+    return datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc)
+
+
+# endregion
+
+
+# region Unreal PRNG
 
 MASK32 = 0xFFFFFFFF
 UE_EPOCH_OFFSET_MS = 62_135_596_800_000  # ms from 0001-01-01 to 1970-01-01
-RESET_TZ_HOURS = -3  # daily reset at 03:00 UTC
 
-BINS_CACHE_PATH = Path(__file__).resolve().parent.parent / ".cache" / "loftia_bins.json"
-BINS_CACHE_TTL = timedelta(days=1)
-BINS_REQUEST_TIMEOUT = 15.0
 
-LoftTopic = Literal["all", "hunt", "bins"]
+def _build_crc_table() -> tuple[int, ...]:
+    table: list[int] = []
+    for i in range(256):
+        r = i
+        for _ in range(8):
+            r = (0xEDB88320 ^ (r >> 1)) if (r & 1) else (r >> 1)
+        table.append(r & MASK32)
+    return tuple(table)
+
+
+CRC_TABLE = _build_crc_table()
+
+
+def _str_crc32(text: str) -> int:
+    """Unreal FCrc::StrCrc32 over UTF-32 code points."""
+    crc = MASK32
+    for ch in text:
+        cp = ord(ch)
+        for _ in range(4):
+            crc = (crc >> 8) ^ CRC_TABLE[(crc ^ cp) & 0xFF]
+            cp >>= 8
+    return (crc ^ MASK32) & MASK32
+
+
+def _hash_mix(t: int, e: int) -> int:
+    """Unreal-compatible 32-bit hash mix."""
+    t &= MASK32
+    e &= MASK32
+    r = 2654435769  # 0x9E3779B9
+
+    for shift1, shift2, shift3 in ((13, 8, 13), (12, 16, 5), (3, 10, 15)):
+        t = (t - e) & MASK32 if shift1 == 13 else (t - e - r) & MASK32
+        t = (t ^ (e >> shift1)) & MASK32
+        r = (r - t - e) & MASK32
+        r = (r ^ (t << shift2)) & MASK32
+        e = (e - r - t) & MASK32
+        e = (e ^ (r >> shift3)) & MASK32
+    return e
+
+
+def _fround(value: float) -> float:
+    """Round a float to IEEE 754 float32, matching JS Math.fround."""
+    return struct.unpack(">f", struct.pack(">f", value))[0]
+
+
+def _random_fraction(seed: int) -> float:
+    """FRandomStream::GetFraction()."""
+    e = ((seed & MASK32) * 196314165 + 907633515) & MASK32
+    bits = (e >> 9) | 0x3F800000  # 1065353216 == 1.0f
+    return struct.unpack(">f", struct.pack(">I", bits))[0] - 1.0
+
+
+# endregion
+
+
+# region Treasure Hunt
+
+TREASURE_HUNT_OFFSET_MINUTES = 30
+TREASURE_HUNT_DURATION_MS = 5 * MINUTE_MS
 
 
 class ZoneEntry(TypedDict):
@@ -70,26 +140,6 @@ class TreasureHuntInfo(TypedDict):
     map_url: str
 
 
-class BinItem(TypedDict):
-    name: str
-    qty: int
-    source: list[str]
-    ingredients: list[str]
-
-
-class ContributionBinInfo(TypedDict):
-    name: str
-    level: str
-    reward_sols: int
-    refresh_at: datetime
-    items: list[BinItem]
-
-
-class ContributionSectionInfo(TypedDict):
-    effort: str
-    bins: list[ContributionBinInfo]
-
-
 TREASURE_HUNT_ZONES: list[ZoneEntry] = [
     {
         "zone": "Historical Quarter",
@@ -111,14 +161,368 @@ TREASURE_HUNT_ZONES: list[ZoneEntry] = [
     },
 ]
 
+
+def _get_hunt_window(now_ms: int, offset_minutes: int) -> HuntWindow:
+    """Calculate the active or upcoming hourly event window in epoch milliseconds."""
+    offset_ms = offset_minutes * MINUTE_MS
+    start = math.floor((now_ms - offset_ms) / HOUR_MS) * HOUR_MS + offset_ms
+    if now_ms >= start + TREASURE_HUNT_DURATION_MS:
+        start += HOUR_MS
+    return {
+        "start_ms": start,
+        "end_ms": start + TREASURE_HUNT_DURATION_MS,
+        "live": now_ms >= start,
+    }
+
+
+def _resolve_treasure_hunt(now_ms: int) -> TreasureHuntInfo:
+    """Compute schedule and location details for the current or next treasure hunt."""
+    window = _get_hunt_window(now_ms, TREASURE_HUNT_OFFSET_MINUTES)
+    start_at = _utc_from_ms(window["start_ms"])
+    end_at = _utc_from_ms(window["end_ms"])
+    next_start_at = _utc_from_ms(window["start_ms"] + HOUR_MS)
+
+    zone = TREASURE_HUNT_ZONES[start_at.hour % len(TREASURE_HUNT_ZONES)]
+    next_zone = TREASURE_HUNT_ZONES[next_start_at.hour % len(TREASURE_HUNT_ZONES)]
+
+    return {
+        "where": f"{zone['zone']}, {zone['district']}",
+        "live": window["live"],
+        "start_at": start_at,
+        "end_at": end_at,
+        "next_start_at": next_start_at,
+        "next_where": f"{next_zone['zone']}, {next_zone['district']}",
+        "map_url": f"{LOFTIA_CODEX_URL}{zone['href']}",
+    }
+
+
 # endregion
 
 
-# region Cache Models
+# region Daily Chests
+
+CHESTS_URL = f"{LOFTIA_CODEX_URL}/chests"
+CHEST_SPAWN_GROUP = "SpawnGroups.KeysAndChests.DistrictDaily"
 
 
-def _utc_from_ms(epoch_ms: int) -> datetime:
-    return datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc)
+class DailyChestInfo(TypedDict):
+    district: str
+    district_slug: str
+    place: str
+    chest_name: str
+    chest_slug: str
+    golden: bool
+    event: bool
+    key_name: str
+    key_qty: int
+    coords: tuple[int, int]
+    map_url: str
+    spot_url: str
+    image_url: str
+    refresh_at: datetime
+
+
+class DailyChestsInfo(TypedDict):
+    date: str
+    summary: str
+    refresh_at: datetime
+    chests: list[DailyChestInfo]
+
+
+@dataclass(frozen=True, slots=True)
+class ChestPoint:
+    x: int
+    y: int
+    place: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChestKind:
+    tag: str
+    golden: bool
+    event: bool
+    name: str
+    slug: str
+    image: str
+    key_name: str
+    key_qty: int
+
+
+@dataclass(frozen=True, slots=True)
+class DistrictChestDef:
+    slug: str
+    name: str
+    map_name: str
+    points: tuple[ChestPoint, ...]
+    kinds: tuple[ChestKind, ...]
+    candidates: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ChestKindSpec:
+    tag_suffix: str
+    name: str
+    slug_prefix: str
+    slug_suffix: str
+    image_file: str
+    golden: bool = False
+    key_name: str = "Chest Key"
+    key_qty: int = 3
+
+
+_HOLIDAY_CHEST = ChestKind(
+    tag="ItemConfig.ForageSpot.TreasureHunt.Event.Holidays2026",
+    golden=False,
+    event=True,
+    name="Holiday Chest",
+    slug="holiday-chest-th-chest-event-holidays",
+    image="/models/spots/holiday-chest-th-chest-event-holidays.webp",
+    key_name="Chest Key",
+    key_qty=3,
+)
+
+_STANDARD_CHEST_SPECS: tuple[_ChestKindSpec, ...] = (
+    _ChestKindSpec(
+        tag_suffix="Chest_Hat",
+        name="Treasure Chest - Hats",
+        slug_prefix="treasure-chest-hats-th-chest",
+        slug_suffix="hats",
+        image_file="treasure-chest-hats-th-chest-hg-hats.webp",
+    ),
+    _ChestKindSpec(
+        tag_suffix="Chest_LowerBody",
+        name="Treasure Chest - Pants",
+        slug_prefix="treasure-chest-pants-th-chest",
+        slug_suffix="lower",
+        image_file="treasure-chest-pants-th-chest-hg-lower.webp",
+    ),
+    _ChestKindSpec(
+        tag_suffix="Chest_Shoes",
+        name="Treasure Chest - Shoes",
+        slug_prefix="treasure-chest-shoes-th-chest",
+        slug_suffix="shoes",
+        image_file="treasure-chest-shoes-th-chest-hg-shoes.webp",
+    ),
+    _ChestKindSpec(
+        tag_suffix="Chest_UpperBody",
+        name="Treasure Chest - Shirts",
+        slug_prefix="treasure-chest-shirts-th-chest",
+        slug_suffix="upper",
+        image_file="treasure-chest-shirts-th-chest-hg-upper.webp",
+    ),
+    _ChestKindSpec(
+        tag_suffix="GoldenChest",
+        name="Golden Treasure Chest",
+        slug_prefix="golden-treasure-chest-th-chest",
+        slug_suffix="golden",
+        image_file="golden-treasure-chest-th-chest-hg-golden.webp",
+        golden=True,
+        key_name="Golden Chest Key",
+        key_qty=1,
+    ),
+)
+
+_DEFAULT_CHEST_CANDIDATES: tuple[tuple[int, int], ...] = tuple(
+    (point_idx, kind_idx) for point_idx in range(4) for kind_idx in range(6)
+)
+
+
+def _build_district_chest_kinds(tag_code: str, slug_code: str) -> tuple[ChestKind, ...]:
+    """Build the ordered chest kind tuple for a district from shared definitions."""
+    standard = tuple(
+        ChestKind(
+            tag=f"ItemConfig.ForageSpot.TreasureHunt.{tag_code}.{spec.tag_suffix}",
+            golden=spec.golden,
+            event=False,
+            name=spec.name,
+            slug=f"{spec.slug_prefix}-{slug_code}-{spec.slug_suffix}",
+            image=f"/models/spots/{spec.image_file}",
+            key_name=spec.key_name,
+            key_qty=spec.key_qty,
+        )
+        for spec in _STANDARD_CHEST_SPECS
+    )
+    return (_HOLIDAY_CHEST, *standard)
+
+
+DAILY_CHEST_DISTRICTS: tuple[DistrictChestDef, ...] = (
+    DistrictChestDef(
+        slug="loftia-city",
+        name="Loftia City",
+        map_name="Maps.LoftiaCity",
+        points=(
+            ChestPoint(2715, -11462, "Airtram Station"),
+            ChestPoint(-10003, 2948, "Scrap Quarter"),
+            ChestPoint(18965, -8589, "The Hills"),
+            ChestPoint(11317, 629, "Global Village"),
+        ),
+        kinds=_build_district_chest_kinds("LC", "lc"),
+        candidates=_DEFAULT_CHEST_CANDIDATES,
+    ),
+    DistrictChestDef(
+        slug="hanging-gardens",
+        name="Hanging Gardens",
+        map_name="Maps.HangingGardens",
+        points=(
+            ChestPoint(-15879, -8321, "Bamboo Forest"),
+            ChestPoint(-3131, -11116, "Central Lake"),
+            ChestPoint(8891, 10183, "The Overgrowth"),
+            ChestPoint(-22790, 12698, "Secret Lake"),
+        ),
+        kinds=_build_district_chest_kinds("HG", "hg"),
+        candidates=_DEFAULT_CHEST_CANDIDATES,
+    ),
+    DistrictChestDef(
+        slug="gridfall",
+        name="The Gridfall",
+        map_name="Maps.SalvagingDistrict",
+        points=(
+            ChestPoint(11072, -796, "Neon Alley"),
+            ChestPoint(-19369, -609, "Concrete Jungle"),
+            ChestPoint(229, 207, "Patchwork Plaza"),
+            ChestPoint(965, 10143, "Historical Quarter"),
+        ),
+        kinds=_build_district_chest_kinds("SD", "sd"),
+        candidates=_DEFAULT_CHEST_CANDIDATES,
+    ),
+)
+
+_NUMBER_WORDS = ("No", "One", "Two", "Three", "Four", "Five")
+
+
+def _next_utc_midnight(dt: datetime) -> datetime:
+    utc_dt = dt.astimezone(timezone.utc)
+    return datetime(utc_dt.year, utc_dt.month, utc_dt.day, tzinfo=timezone.utc) + timedelta(days=1)
+
+
+def _pick_district_chest(
+    district: DistrictChestDef,
+    utc_date: str,
+    spawn_group: str = CHEST_SPAWN_GROUP,
+) -> tuple[int, int] | None:
+    """Select today's (point_index, kind_index) for a district using Unreal FRandomStream."""
+    count = len(district.candidates)
+    if not count:
+        return None
+
+    seed_str = f"{utc_date}|{spawn_group}|{district.map_name}|GLOBAL"
+    frac = _random_fraction(_str_crc32(seed_str))
+    choice_idx = math.trunc(_fround(frac * count))
+    return district.candidates[min(choice_idx, count - 1)]
+
+
+def _chest_count_word(count: int) -> str:
+    return _NUMBER_WORDS[count] if count < len(_NUMBER_WORDS) else str(count)
+
+
+def _format_chests_summary(kinds: Sequence[ChestKind]) -> str:
+    """Format the daily chest summary matching Loftia Codex's headline text."""
+    if not kinds:
+        return ""
+
+    gold_count = sum(1 for kind in kinds if kind.golden)
+    holiday_count = sum(1 for kind in kinds if kind.event)
+    purple_count = len(kinds) - gold_count - holiday_count
+
+    if holiday_count:
+        parts = [
+            (count, label)
+            for count, label in ((holiday_count, "holiday"), (gold_count, "gold"), (purple_count, "purple"))
+            if count
+        ]
+        formatted = [
+            f"{_chest_count_word(count).lower() if idx else _chest_count_word(count)} {label}"
+            for idx, (count, label) in enumerate(parts)
+        ]
+        last_count = parts[-1][0]
+        joined = f"{', '.join(formatted[:-1])} and {formatted[-1]}" if len(formatted) > 1 else formatted[0]
+        return f"{joined} chest{'' if last_count == 1 else 's'} today"
+
+    if gold_count == 0:
+        return f"{_chest_count_word(purple_count)} purple chest{'' if purple_count == 1 else 's'} today"
+    if purple_count == 0:
+        return f"{_chest_count_word(gold_count).upper()} GOLDEN CHEST{'' if gold_count == 1 else 'S'} TODAY!!!"
+    return (
+        f"{_chest_count_word(gold_count)} gold and "
+        f"{_chest_count_word(purple_count).lower()} purple chest{'' if purple_count == 1 else 's'} today"
+    )
+
+
+def _resolve_daily_chests(now_ms: int) -> DailyChestsInfo:
+    """Compute today's chest kind and spawn location for each district (resets 00:00 UTC)."""
+    now_utc = _utc_from_ms(now_ms)
+    utc_date = now_utc.strftime("%Y-%m-%d")
+    refresh_at = _next_utc_midnight(now_utc)
+
+    chests: list[DailyChestInfo] = []
+    picked_kinds: list[ChestKind] = []
+
+    for district in DAILY_CHEST_DISTRICTS:
+        picked = _pick_district_chest(district, utc_date)
+        if picked is None:
+            continue
+        point_idx, kind_idx = picked
+        point = district.points[point_idx]
+        kind = district.kinds[kind_idx]
+        picked_kinds.append(kind)
+        chests.append(
+            {
+                "district": district.name,
+                "district_slug": district.slug,
+                "place": point.place,
+                "chest_name": kind.name,
+                "chest_slug": kind.slug,
+                "golden": kind.golden,
+                "event": kind.event,
+                "key_name": kind.key_name,
+                "key_qty": kind.key_qty,
+                "coords": (point.x, point.y),
+                "map_url": f"{LOFTIA_CODEX_URL}/map/{district.slug}",
+                "spot_url": f"{LOFTIA_CODEX_URL}/spots/{kind.slug}",
+                "image_url": f"{LOFTIA_CODEX_URL}{kind.image}",
+                "refresh_at": refresh_at,
+            }
+        )
+
+    return {
+        "date": utc_date,
+        "summary": _format_chests_summary(picked_kinds),
+        "refresh_at": refresh_at,
+        "chests": chests,
+    }
+
+
+# endregion
+
+
+# region Contribution Bins
+
+BINS_URL = f"{LOFTIA_CODEX_URL}/bins"
+RESET_TZ_HOURS = -3  # daily bin reset at 03:00 UTC
+
+BINS_CACHE_PATH = Path(__file__).resolve().parent.parent / ".cache" / "loftia_bins.json"
+BINS_CACHE_TTL = timedelta(days=1)
+BINS_REQUEST_TIMEOUT = 15.0
+
+
+class BinItem(TypedDict):
+    name: str
+    qty: int
+    source: list[str]
+    ingredients: list[str]
+
+
+class ContributionBinInfo(TypedDict):
+    name: str
+    level: str
+    reward_sols: int
+    refresh_at: datetime
+    items: list[BinItem]
+
+
+class ContributionSectionInfo(TypedDict):
+    effort: str
+    bins: list[ContributionBinInfo]
 
 
 def _parse_utc_iso(value: Any, *, field_name: str) -> datetime:
@@ -137,6 +541,13 @@ def _parse_cached_item(item: Mapping[str, Any]) -> BinItem:
         "source": [str(s) for s in item.get("source", ())],
         "ingredients": [str(i) for i in item.get("ingredients", ())],
     }
+
+
+def _parse_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,59 +661,6 @@ class BinsCache:
         )
 
 
-# endregion
-
-
-# region Unreal PRNG & Bundle Selection
-
-
-def _build_crc_table() -> tuple[int, ...]:
-    table: list[int] = []
-    for i in range(256):
-        r = i
-        for _ in range(8):
-            r = (0xEDB88320 ^ (r >> 1)) if (r & 1) else (r >> 1)
-        table.append(r & MASK32)
-    return tuple(table)
-
-
-CRC_TABLE = _build_crc_table()
-
-
-def _str_crc32(text: str) -> int:
-    """Unreal FCrc::StrCrc32 over UTF-32 code points."""
-    crc = MASK32
-    for ch in text:
-        cp = ord(ch)
-        for _ in range(4):
-            crc = (crc >> 8) ^ CRC_TABLE[(crc ^ cp) & 0xFF]
-            cp >>= 8
-    return (crc ^ MASK32) & MASK32
-
-
-def _hash_mix(t: int, e: int) -> int:
-    """Unreal-compatible 32-bit hash mix."""
-    t &= MASK32
-    e &= MASK32
-    r = 2654435769  # 0x9E3779B9
-
-    for shift1, shift2, shift3 in ((13, 8, 13), (12, 16, 5), (3, 10, 15)):
-        t = (t - e) & MASK32 if shift1 == 13 else (t - e - r) & MASK32
-        t = (t ^ (e >> shift1)) & MASK32
-        r = (r - t - e) & MASK32
-        r = (r ^ (t << shift2)) & MASK32
-        e = (e - r - t) & MASK32
-        e = (e ^ (r >> shift3)) & MASK32
-    return e
-
-
-def _random_fraction(seed: int) -> float:
-    """FRandomStream::GetFraction()."""
-    e = ((seed & MASK32) * 196314165 + 907633515) & MASK32
-    bits = (e >> 9) | 0x3F800000  # 1065353216 == 1.0f
-    return struct.unpack(">f", struct.pack(">I", bits))[0] - 1.0
-
-
 def _period_index(now_ms: int, refresh_hours: int, tz_hours: int = RESET_TZ_HOURS) -> int:
     """Compute the reset period index for a given refresh cadence."""
     hours = (now_ms + UE_EPOCH_OFFSET_MS) / HOUR_MS + tz_hours
@@ -326,19 +684,6 @@ def _pick_bin_bundle(
     frac = _random_fraction(_hash_mix(idx, _str_crc32(bin_def.bin_id)))
     choice_idx = min(int(frac * len(bundle_ids)), len(bundle_ids) - 1)
     return bundle_ids[choice_idx], refresh_at_ms
-
-
-# endregion
-
-
-# region HTML Parsing
-
-
-def _parse_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(str(value).strip())
-    except (TypeError, ValueError):
-        return default
 
 
 def _parse_bin_items(ul: Tag) -> list[BinItem]:
@@ -412,6 +757,27 @@ def _parse_bins_html(html: str) -> tuple[CachedSection, ...]:
     return tuple(sections)
 
 
+def _resolve_contribution_sections(catalog: BinsCache, now_ms: int) -> list[ContributionSectionInfo]:
+    """Resolve active contribution bin items and reset timestamps from a cached catalog."""
+    results: list[ContributionSectionInfo] = []
+    for section in catalog.sections:
+        bins_out: list[ContributionBinInfo] = []
+        for bin_def in section.bins:
+            bundle_id, refresh_at_ms = _pick_bin_bundle(bin_def, now_ms)
+            items = bin_def.bundles.get(bundle_id, []) if bundle_id else []
+            bins_out.append(
+                {
+                    "name": bin_def.name,
+                    "level": bin_def.level,
+                    "reward_sols": bin_def.reward_sols,
+                    "refresh_at": _utc_from_ms(refresh_at_ms),
+                    "items": [_parse_cached_item(item) for item in items],
+                }
+            )
+        results.append({"effort": section.effort, "bins": bins_out})
+    return results
+
+
 # endregion
 
 
@@ -419,7 +785,7 @@ def _parse_bins_html(html: str) -> tuple[CachedSection, ...]:
 
 
 class LoftiaCodexClient:
-    """Data client for Loftia Codex Treasure Hunt schedules and Contribution Bins."""
+    """Data client for Loftia Codex Treasure Hunt schedules, Daily Chests, and Contribution Bins."""
 
     def __init__(
         self,
@@ -438,41 +804,28 @@ class LoftiaCodexClient:
         self._bins_cache: BinsCache | None = None
         self._bins_lock: asyncio.Lock = asyncio.Lock()
 
+    # region Treasure Hunt
+
     @staticmethod
     def _get_window(now_ms: int, offset_minutes: int) -> HuntWindow:
         """Calculate the active or upcoming hourly event window in epoch milliseconds."""
-        offset_ms = offset_minutes * MINUTE_MS
-        start = math.floor((now_ms - offset_ms) / HOUR_MS) * HOUR_MS + offset_ms
-        if now_ms >= start + TREASURE_HUNT_DURATION_MS:
-            start += HOUR_MS
-        return {
-            "start_ms": start,
-            "end_ms": start + TREASURE_HUNT_DURATION_MS,
-            "live": now_ms >= start,
-        }
+        return _get_hunt_window(now_ms, offset_minutes)
 
     def get_treasure_hunt(self, now_ms: int | None = None) -> TreasureHuntInfo:
         """Return schedule and location details for the current or next treasure hunt."""
-        if now_ms is None:
-            now_ms = int(time.time() * 1000)
+        return _resolve_treasure_hunt(_resolve_now_ms(now_ms))
 
-        window = self._get_window(now_ms, TREASURE_HUNT_OFFSET_MINUTES)
-        start_at = _utc_from_ms(window["start_ms"])
-        end_at = _utc_from_ms(window["end_ms"])
-        next_start_at = _utc_from_ms(window["start_ms"] + HOUR_MS)
+    # endregion
 
-        zone = TREASURE_HUNT_ZONES[start_at.hour % len(TREASURE_HUNT_ZONES)]
-        next_zone = TREASURE_HUNT_ZONES[next_start_at.hour % len(TREASURE_HUNT_ZONES)]
+    # region Daily Chests
 
-        return {
-            "where": f"{zone['zone']}, {zone['district']}",
-            "live": window["live"],
-            "start_at": start_at,
-            "end_at": end_at,
-            "next_start_at": next_start_at,
-            "next_where": f"{next_zone['zone']}, {next_zone['district']}",
-            "map_url": f"{LOFTIA_CODEX_URL}{zone['href']}",
-        }
+    def get_daily_chests(self, now_ms: int | None = None) -> DailyChestsInfo:
+        """Return today's chest kind and spawn location for each district (resets 00:00 UTC)."""
+        return _resolve_daily_chests(_resolve_now_ms(now_ms))
+
+    # endregion
+
+    # region Contribution Bins
 
     def _load_bins_cache_from_disk(self) -> BinsCache | None:
         if not self.cache_path.is_file():
@@ -582,29 +935,10 @@ class LoftiaCodexClient:
         force_refresh: bool = False,
     ) -> list[ContributionSectionInfo]:
         """Resolve active contribution bin items and reset timestamps from the cached catalog."""
-        if now_ms is None:
-            now_ms = int(time.time() * 1000)
-
         catalog = await self.ensure_bins_catalog(force_refresh=force_refresh)
-        results: list[ContributionSectionInfo] = []
+        return _resolve_contribution_sections(catalog, _resolve_now_ms(now_ms))
 
-        for section in catalog.sections:
-            bins_out: list[ContributionBinInfo] = []
-            for bin_def in section.bins:
-                bundle_id, refresh_at_ms = _pick_bin_bundle(bin_def, now_ms)
-                items = bin_def.bundles.get(bundle_id, []) if bundle_id else []
-                bins_out.append(
-                    {
-                        "name": bin_def.name,
-                        "level": bin_def.level,
-                        "reward_sols": bin_def.reward_sols,
-                        "refresh_at": _utc_from_ms(refresh_at_ms),
-                        "items": [_parse_cached_item(item) for item in items],
-                    }
-                )
-            results.append({"effort": section.effort, "bins": bins_out})
-
-        return results
+    # endregion
 
 
 # endregion

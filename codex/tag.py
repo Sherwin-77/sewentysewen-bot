@@ -46,6 +46,11 @@ DEFAULT_TAG_TARGETS: tuple[TagScanTarget, ...] = (
         page_url=f"{LOFTIA_CODEX_BASE_URL}/bins",
         keyword="data-bin",
     ),
+    TagScanTarget(
+        label="Chests",
+        page_url=f"{LOFTIA_CODEX_BASE_URL}/chests",
+        keyword="SpawnGroups.KeysAndChests.DistrictDaily",
+    ),
 )
 
 
