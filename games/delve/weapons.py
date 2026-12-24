@@ -35,6 +35,10 @@ class Passive:
         """React after ``me`` attacked, even for no damage, while the foe is still standing."""
         return ""
 
+    def status(self, game: Game) -> str:
+        """Text for the fighter's line on the board, for passives that are only on at times."""
+        return ""
+
 
 class Archery(Passive):
     text = "+1 ranged damage from 3 steps"
@@ -44,10 +48,10 @@ class Archery(Passive):
 
 
 class Dodge(Passive):
-    text = "30% dodge chance, +5% per momentum"
+    text = "26% dodge chance, +5% per momentum"
 
     def defend(self, game, me, foe, damage, rng):
-        return 0 if rng.random() < 0.30 + 0.05 * me.momentum else damage
+        return 0 if rng.random() < 0.26 + 0.05 * me.momentum else damage
 
 
 class Lifesteal(Passive):
@@ -117,6 +121,48 @@ class Motivesien(Passive):
         return damage + 2 if me.hp < foe.hp else damage
 
 
+class Precision(Passive):
+    text = "5% chance to deal double damage, +5% each round, otherwise 1 less"
+
+    def attack(self, game, me, foe, damage, ranged, rng):
+        return damage * 2 if rng.randrange(100) < 5 * game.round else damage - 1
+
+
+class Radar(Passive):
+    text = "take a third less attack damage on odd rounds (📡)"
+
+    def defend(self, game, me, foe, damage, rng):
+        return damage - (damage + 1) // 3 if game.round % 2 else damage  # rounds the cut to the nearest number
+
+    def status(self, game):
+        return "📡 Radar on" if game.round % 2 else ""
+
+
+class Fataliti(Passive):
+    text = (
+        "30% chance (45% while your HP is lower) for Fataliti: +3 damage, "
+        f"foe gets {EFFECTS[EXPOSED]} for 2 turns and you for 1. "
+        f"Otherwise -2 damage, and you get {EFFECTS[WARD]} for 1 turn"
+    )
+
+    # ``me.stack`` is 1 while an attack triggers Fataliti. Grand Finale sets it in advance.
+    def attack(self, game, me, foe, damage, ranged, rng):
+        if not me.stack and rng.randrange(100) < (45 if me.hp < foe.hp else 30):
+            me.stack = 1
+        return damage + 3 if me.stack else damage - 2
+
+    def hit(self, game, me, foe, damage):
+        if not me.stack:
+            return ""
+        return " 🧨 Fataliti!" + (foe.give(EXPOSED, 2) if foe.hp else "")
+
+    def after_attack(self, game, me, foe):
+        # 2 turns, because this turn's tick takes one off right away.
+        effect = EXPOSED if me.stack else WARD
+        me.stack = 0
+        return f" {me.name} gets{me.give(effect, 2)}"
+
+
 # endregion
 
 
@@ -128,15 +174,20 @@ class Skill(NamedTuple):
 
     name: str
     effect: int | None  # None = a random debuff
-    turns: int
+    turns: int  # 0 = no effect
     bonus: int = 0  # added to the weapon's damage
     own: bool = False  # the effect goes to the user instead of the foe
     ranged: bool = False  # can also be used at shooting range
+    prime: bool = False  # sets the user's ``stack`` to 1 first, so that Fataliti always triggers
 
     def describe(self) -> str:
         text = "shoot or hit" if self.ranged else "hit"
         if self.bonus:
             text += f" for {abs(self.bonus)} {'more' if self.bonus > 0 else 'less'}"
+        if self.prime:
+            text += ", always triggers Fataliti"
+        if not self.turns:
+            return f"**{self.name}**: {text}"
         effect = "a random debuff" if self.effect is None else str(EFFECTS[self.effect])
         turns = f"{self.turns} turn{'' if self.turns == 1 else 's'}"
         return f"**{self.name}**: {text}, {'you get' if self.own else 'foe gets'} {effect} for {turns}"
@@ -160,12 +211,15 @@ class Weapon(NamedTuple):
     push: int = 0  # knockback when hitting with 2+ momentum
     skill: Skill | None = None
     inflict: Inflict | None = None
+    delve: int = 0  # extra damage in dungeon runs only, to balance them apart from duels
 
-    def describe(self) -> str:
+    def describe(self, solo: bool = False) -> str:
         text = f"**{self.name}**: melee {self.melee}"
         if self.shot:
             text += f", ranged {self.shot} (up to {self.range} step{'' if self.range == 1 else 's'})"
         text += f". {self.passive.text}"
+        if solo and self.delve:
+            text += f". 🏰 +{self.delve} damage in dungeons"
         return f"{text}\n-# ✨ {self.skill.describe()}" if self.skill else text
 
 
@@ -175,19 +229,22 @@ WEAPONS: list[Weapon] = [
     Weapon("🏹 Bow", 5, Archery(), shot=3, range=3, skill=Skill("Mark", EXPOSED, 3, -1, ranged=True)),
     Weapon("🗡️ Dagger", 5, Dodge(), skill=Skill("Poison", BLEED, 3)),
     Weapon("🪓 Axe", 5, Lifesteal(), skill=Skill("Cripple", WEAK, 2)),
-    Weapon("⛏️ Pickaxe", 6, Crack(), skill=Skill("Sunder", EXPOSED, 3)),
+    Weapon("⛏️ Pickaxe", 6, Crack(), skill=Skill("Sunder", EXPOSED, 3), delve=1),
     Weapon("🪄 Wand", 4, Drain(), shot=2, range=2, skill=Skill("Hex", WEAK, 2, ranged=True)),
     Weapon("🚪 Door", 4, Thicc(), skill=Skill("Barricade", WARD, 2, own=True)),
-    Weapon("💣 Bomb", 5, Explosion(), shot=3, range=1, skill=Skill("Ignite", BLEED, 5, ranged=True)),
-    Weapon("🎲 Dice", 5, Lucc(), skill=Skill("Gamble", None, 3, 1)),
-    Weapon("📢 Loudspeaker", 5, Motivesien(), skill=Skill("Hype", STRONG, 2, 1, own=True)),
+    Weapon("💣 Bomb", 5, Explosion(), shot=3, range=1, skill=Skill("Ignite", BLEED, 5, ranged=True), delve=1),
+    Weapon("🎲 Dice", 5, Lucc(), skill=Skill("Gamble", None, 3, 1), delve=1),
+    Weapon("📢 Loudspeaker", 5, Motivesien(), skill=Skill("Hype", STRONG, 2, 1, own=True), delve=1),
+    Weapon("🔫 Gun", 4, Precision(), shot=4, range=2, skill=Skill("Steady Aim", STRONG, 2, -1, own=True, ranged=True)),
+    Weapon("🛰️ Satellite", 5, Radar(), shot=2, range=4, skill=Skill("Orbital Beam", BLEED, 3, -1, ranged=True), delve=1),
+    Weapon("🧨 Firecracker", 5, Fataliti(), shot=2, range=2, skill=Skill("Grand Finale", None, 0, ranged=True, prime=True)),
     # monsters only
     Weapon("Slam", 3, reach=1, inflict=Inflict(WEAK, 2, 30)),
     Weapon("Shortbow", 3, shot=3, range=3),
     Weapon("Rusty spear", 4, reach=1, inflict=Inflict(BLEED, 3, 40)),
     Weapon("Stone fists", 5, push=1, inflict=Inflict(EXPOSED, 3, 40)),
-    Weapon("Dragonfire", 6, shot=3, range=3, inflict=Inflict(BLEED, 3, 50)),
+    Weapon("Dragonfire", 5, shot=3, range=3, inflict=Inflict(BLEED, 3, 50)),
 ]
-PLAYER_WEAPONS = range(1, 10)
+PLAYER_WEAPONS = range(1, 13)
 
 # endregion

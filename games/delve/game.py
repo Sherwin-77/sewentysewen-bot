@@ -5,7 +5,8 @@
 #   2. Run `python -m games.delve.sim 120` and tune until these hold:
 #      - Meta weapon wins 55-60% of duels, every other weapon 40-55%.
 #      - The first player wins at most 55% of duels.
-#      - Median dungeon depth is about 5-8 with `react` and `skilled`, and `stall` never gets further than that.
+#      - Median dungeon depth (the floor where a run ends) is about 5-10 with `react` and
+#        `skilled`, and `stall` never gets further than that.
 #   3. If `lookahead` is far from `scripted`, or many more duels reach the deathmatch (16% now), look
 #      for a stalling trick. Fix the rule itself, since weapon numbers rarely help.
 #   4. Run `python -m pytest games/delve`.
@@ -35,6 +36,7 @@ from .weapons import HERO_HP, PLAYER_WEAPONS, WEAPONS, Weapon
 
 START_DIST = 3
 ROOM_DIST = 2  # monsters start closer, so ranged weapons get fewer free shots
+ROOM_HEAL = 2  # HP restored after each dungeon room
 MAX_DIST = 4
 MAX_MOMENTUM = 3
 GUARD_DIVISOR = 4  # guarding blocks 75% of an attack
@@ -45,8 +47,10 @@ DEATHMATCH_TURN = 30  # from here on, no backing off and acting costs HP
 # The whole match is stored in its button IDs. After adding a field or reordering WEAPONS, KINDS
 # or EFFECTS, bump the prefix so that old buttons stop working instead of loading the wrong data.
 # Numbers are written in hex to stay under Discord's limit of 100 characters.
-ID_PREFIX = "000"
-ID_PATTERN = rf"{ID_PREFIX}:(?P<state>[0-9a-f]+(?::[0-9a-f]+){{20}}):(?P<move>[1-9abmsgkfdpwx])"
+ID_PREFIX = "001"
+ID_PATTERN = rf"{ID_PREFIX}:(?P<state>[0-9a-f]+(?::[0-9a-f]+){{20}}):(?P<move>[1-9A-Zabmsgkfdpwx])"
+# One button code per player weapon, in order. Letters are uppercase because moves use lowercase ones.
+PICKS = "123456789ABCDEFGHIJ"[: len(PLAYER_WEAPONS)]
 
 
 class Kind(NamedTuple):
@@ -59,11 +63,11 @@ class Kind(NamedTuple):
 
 KINDS: list[Kind] = [
     Kind("Hero", HERO_HP, 0),
-    Kind("🟢 Slime", 5, 10),
-    Kind("👺 Goblin", 6, 11, back=50),
-    Kind("💀 Skeleton", 7, 12, guard=20),
-    Kind("🗿 Golem", 9, 13, guard=60),
-    Kind("🐉 Dragon", 12, 14, guard=30),
+    Kind("🟢 Slime", 5, 13),
+    Kind("👺 Goblin", 6, 14, back=50),
+    Kind("💀 Skeleton", 7, 15, guard=20),
+    Kind("🗿 Golem", 9, 16, guard=60),
+    Kind("🐉 Dragon", 9, 17, guard=30),
 ]
 DRAGON = 5
 
@@ -168,6 +172,11 @@ class Game:
         return not self.f[0].hp or (not self.solo and not self.f[1].hp)
 
     @property
+    def round(self) -> int:
+        """Current round of this fight, from 1. Duels spend their first two turns on picking weapons."""
+        return self.turn // 2 + self.solo
+
+    @property
     def burn(self) -> int:
         """HP lost for acting this turn: 0 before the deathmatch, then +1 every 4 turns."""
         return max(0, (self.turn - DEATHMATCH_TURN) // 4 + 1)
@@ -178,7 +187,7 @@ class Game:
         if self.over:
             return ""
         if self.picking:
-            moves = "123456789"
+            moves = PICKS
         elif self.fighting:
             moves = "abmsgk"
         else:
@@ -212,8 +221,12 @@ class Game:
 
     # region Battle (same for players and monsters)
 
+    def bonus(self, me: Fighter, foe: Fighter) -> int:
+        """Damage added to an attack by effects, and by the weapon's dungeon bonus in solo runs."""
+        return me.boost(foe) + (me.arm.delve if self.solo else 0)
+
     def strike(self, me: Fighter, foe: Fighter, base: int, ranged: bool, rng: Random) -> str:
-        damage = base + me.boost(foe) + rng.randint(-1, 1)
+        damage = base + self.bonus(me, foe) + rng.randint(-1, 1)
         damage = me.arm.passive.attack(self, me, foe, damage, ranged, rng)
         damage = foe.arm.passive.defend(self, foe, me, damage, rng)
         if foe.guard:
@@ -254,9 +267,11 @@ class Game:
         elif skill:
             ranged, before = self.dist > me.arm.reach, foe.hp
             base = (me.arm.shot if ranged else me.arm.melee) + skill.bonus
+            if skill.prime:
+                me.stack = 1
             log = f"✨ **{skill.name}!** {self.strike(me, foe, base, ranged, rng)}"
             # The foe only gets the effect from an attack that deals damage.
-            if not skill.own and 0 < foe.hp < before:
+            if skill.turns and not skill.own and 0 < foe.hp < before:
                 log += foe.give(rng.choice(DEBUFFS) if skill.effect is None else skill.effect, skill.turns)
         else:
             log = self.strike(me, foe, me.arm.shot, True, rng)
@@ -318,7 +333,11 @@ class Game:
         self.turn = hero.momentum = hero.guard = hero.stack = hero.timers = 0
         # The defeated monster's weapon slot holds the drop.
         foe.weapon = rng.choice([w for w in PLAYER_WEAPONS if w != hero.weapon])
-        log = f"🏆 Victory! +{loot} gold. Found {foe.arm.describe()}"
+        log = f"🏆 Victory! +{loot} gold. Found {foe.arm.describe(solo=True)}"
+        heal = min(ROOM_HEAL, HERO_HP - hero.hp)
+        if heal:
+            hero.hp += heal
+            log += f"\n❤️ You catch your breath: +{heal} HP"
         if self.depth % 3 == 0:
             self.potions += 1
             log += "\n🧪 You also found a potion!"
@@ -327,9 +346,9 @@ class Game:
     def act(self, move: str, rng: Random) -> str:
         """Apply the acting player's move, plus the monster's answer in a dungeon run."""
         hero, foe = self.f
-        if move.isdigit():
+        if move in PICKS:
             me = self.actor
-            me.weapon = int(move)
+            me.weapon = PLAYER_WEAPONS[PICKS.index(move)]
             self.turn += 1
             return self.descend(rng) if self.solo else f"{me.name} picked {me.arm.name}"
         if move == "d":
@@ -340,7 +359,7 @@ class Game:
             return "🧪 You drink a potion."
         if move == "w":
             hero.weapon, foe.weapon = foe.weapon, hero.weapon
-            return f"You equip {hero.arm.describe()}"
+            return f"You equip {hero.arm.describe(solo=True)}"
         log = [self.play(move, rng)]
         if self.solo and self.fighting:
             log.append(self.play(self.monster_move(rng), rng))
@@ -357,7 +376,7 @@ class Game:
         if self.over and self.picking:
             return ["The duel was called off."]
         if self.picking:
-            lines = [WEAPONS[i].describe() for i in PLAYER_WEAPONS]
+            lines = [WEAPONS[i].describe(self.solo) for i in PLAYER_WEAPONS]
             lines.append(f"\n{self.actor.name}, choose your weapon!")
             return ["\n".join(lines)]
 
@@ -367,6 +386,9 @@ class Game:
             if not x.hp:
                 continue
             line = f"{dot} {x.name} ❤️ {x.hp} · {x.arm.name} · ⚡{x.momentum}{' · 🛡️' if x.guard else ''}"
+            status = x.arm.passive.status(self) if self.fighting else ""
+            if status:
+                line += f" · {status}"
             effects = [i for i in range(len(EFFECTS)) if x.left(i)] if self.fighting else []
             if effects:
                 line += " · " + " ".join(f"{EFFECTS[i].icon}{x.left(i)}" for i in effects)
@@ -401,10 +423,10 @@ class Game:
         return sections
 
     def label(self, move: str) -> str:
-        if move.isdigit():
-            return WEAPONS[int(move)].name
+        if move in PICKS:
+            return WEAPONS[PLAYER_WEAPONS[PICKS.index(move)]].name
         me = self.actor
-        boost = me.boost(self.target)
+        boost = self.bonus(me, self.target)
         skill = me.arm.skill.name if me.arm.skill else "Skill"
         return {
             "a": "Move in",

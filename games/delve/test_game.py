@@ -4,11 +4,11 @@ import re
 import pytest
 
 from .effects import BLEED, DEBUFFS, EFFECTS, EXPOSED, MAX_TURNS, RECHARGE, STRONG, TIMERS, WARD, WEAK
-from .game import DEATHMATCH_TURN, ID_PATTERN, SKILL_COOLDOWN, Fighter, Game
+from .game import DEATHMATCH_TURN, ID_PATTERN, KINDS, PICKS, ROOM_HEAL, SKILL_COOLDOWN, Fighter, Game
 from .weapons import HERO_HP, PLAYER_WEAPONS, WEAPONS
 
-BOW, DAGGER, AXE, DOOR, DICE = 1, 2, 3, 6, 8
-SPEAR = 12  # monster weapon that can leave Bleed
+BOW, DAGGER, AXE, PICKAXE, DOOR, DICE, GUN, SATELLITE, FIRECRACKER = 1, 2, 3, 4, 6, 8, 10, 11, 12
+SLAM, SPEAR = 13, 15  # monster weapons that can leave Weak and Bleed
 
 
 class FlatRng:
@@ -28,7 +28,7 @@ class FlatRng:
 
 
 def biggest_game():
-    a, b = (Fighter(2**63 - 1, 5, 24, 14, 3, 1, 3, 8**TIMERS - 1) for _ in range(2))
+    a, b = (Fighter(2**63 - 1, 5, 24, 17, 3, 1, 3, 8**TIMERS - 1) for _ in range(2))
     return Game([a, b], 4, 999, 999, 99999, 99)
 
 
@@ -65,6 +65,23 @@ def test_every_button_id_matches_the_pattern_during_random_play():
         assert game.over
 
 
+def test_every_weapon_can_be_picked_and_monsters_keep_their_own():
+    assert len(PICKS) == len(PLAYER_WEAPONS)
+    for code, weapon in zip(PICKS, PLAYER_WEAPONS):
+        game = Game([Fighter(1), Fighter(2)])
+        assert game.legal(code) and game.label(code) == WEAPONS[weapon].name
+        game.act(code, FlatRng())
+        assert game.f[0].weapon == weapon
+        assert not game.f[0].arm.inflict
+    assert [WEAPONS[kind.weapon].name for kind in KINDS[1:]] == [
+        "Slam",
+        "Shortbow",
+        "Rusty spear",
+        "Stone fists",
+        "Dragonfire",
+    ]
+
+
 def test_same_seed_gives_same_result():
     start = Game([Fighter(1, weapon=DICE), Fighter(2, weapon=DAGGER)], dist=0, turn=2).pack()
     results = []
@@ -90,11 +107,32 @@ def test_guard_blocks_three_quarters():
 
 
 def test_dead_monster_does_not_strike_back():
-    game = Game([Fighter(1, weapon=AXE), Fighter(0, 1, 1, 10)], dist=0, depth=1)
+    game = Game([Fighter(1, weapon=AXE), Fighter(0, 1, 1, SLAM)], dist=0, depth=1)
     game.act("m", random.Random(1))
     assert not game.f[1].hp
     assert game.f[0].hp == HERO_HP
     assert game.gold >= 5
+
+
+@pytest.mark.parametrize("weapon, solo, damage", [(PICKAXE, True, 7), (PICKAXE, False, 6), (AXE, True, 5)])
+def test_dungeon_bonus_applies_only_in_dungeons(weapon, solo, damage):
+    game = Game([Fighter(1, weapon=weapon), Fighter(0, 1, 24, SLAM) if solo else Fighter(2, weapon=AXE)], dist=0, turn=2)
+    assert game.label("m") == f"Melee ({damage})"
+    game.play("m", FlatRng())
+    assert game.f[1].hp == 24 - damage
+
+
+def test_dungeon_bonus_is_shown_only_in_dungeons():
+    assert "in dungeons" in Game([Fighter(1), Fighter(0, 1)]).render()[0]
+    assert "in dungeons" not in Game([Fighter(1), Fighter(2)]).render()[0]
+
+
+@pytest.mark.parametrize("hp, healed", [(10, ROOM_HEAL), (HERO_HP - 1, 1), (HERO_HP, 0)])
+def test_clearing_a_room_heals_up_to_full(hp, healed):
+    game = Game([Fighter(1, hp=hp, weapon=PICKAXE), Fighter(0, 1, 1, SLAM)], dist=0, depth=1)
+    log = game.act("m", FlatRng())
+    assert game.f[0].hp == hp + healed
+    assert ("catch your breath" in log) is bool(healed)
 
 
 def test_deathmatch_cost_rises_every_four_turns():
@@ -148,6 +186,43 @@ def test_stalling_forever_still_ends(weapon):
         game.act(next(m for m in "gbams" if game.legal(m)), FlatRng())
     assert game.over
     assert sum(1 for x in game.f if x.hp) == 1
+
+
+@pytest.mark.parametrize("solo, turn, chance", [(True, 0, 5), (True, 4, 15), (False, 2, 5), (False, 7, 15)])
+def test_precision_chance_grows_each_round(solo, turn, chance):
+    for roll, damage in ((chance - 1, 8), (chance, 3)):
+        game = Game([Fighter(1, weapon=GUN), Fighter(0, 1, 24, SLAM) if solo else Fighter(2, weapon=AXE)], turn=turn)
+        rng = type("Roll", (FlatRng,), {"randrange": lambda self, n, roll=roll: roll})()
+        game.strike(game.f[0], game.f[1], 4, True, rng)
+        assert game.f[1].hp == 24 - damage
+
+
+@pytest.mark.parametrize("base, reduced", [(1, 1), (2, 1), (5, 3), (8, 5)])
+def test_radar_cuts_a_third_on_odd_rounds_and_shows_on_the_board(base, reduced):
+    # Turns 2 and 3 are round 1, turns 4 and 5 are round 2.
+    for turn, damage in ((2, reduced), (3, reduced), (4, base), (5, base), (6, reduced)):
+        game = duel(turn=turn)
+        game.f[1].weapon = SATELLITE
+        blue, red = game.render()[0].splitlines()
+        assert "📡" not in blue and ("📡" in red) is (turn not in (4, 5))
+        game.strike(game.f[0], game.f[1], base, False, FlatRng())
+        assert game.f[1].hp == HERO_HP - damage
+
+
+@pytest.mark.parametrize(
+    "move, hp, roll, triggers",
+    [("m", 24, 29, True), ("m", 24, 30, False), ("m", 23, 44, True), ("m", 23, 45, False), ("k", 24, 99, True)],
+)
+def test_fataliti_swings_damage_and_defense(move, hp, roll, triggers):
+    game = duel()
+    me, foe = game.f
+    me.weapon, me.hp = FIRECRACKER, hp
+    log = game.act(move, type("Roll", (FlatRng,), {"randrange": lambda self, n: roll})())
+    assert foe.hp == HERO_HP - (8 if triggers else 3)
+    assert foe.left(EXPOSED) == (2 if triggers else 0)
+    assert (me.left(EXPOSED), me.left(WARD)) == ((1, 0) if triggers else (0, 1))
+    assert me.stack == 0  # the next attack rolls again
+    assert ("Fataliti!" in log) is triggers
 
 
 def test_killing_blow_in_deathmatch_costs_nothing():
@@ -204,7 +279,7 @@ def test_timers_reject_too_many_turns():
     with pytest.raises(ValueError):
         Fighter(1).give(BLEED, MAX_TURNS + 1)
     skills = [WEAPONS[i].skill for i in PLAYER_WEAPONS]
-    assert all(skill and 0 < skill.turns <= MAX_TURNS for skill in skills)
+    assert all(skill and (skill.prime or skill.turns > 0) and skill.turns <= MAX_TURNS for skill in skills)
     assert all(0 < w.inflict.turns <= MAX_TURNS for w in WEAPONS if w.inflict)
 
 
@@ -256,7 +331,7 @@ def test_monster_hits_can_leave_an_effect():
 
 
 def test_effects_and_cooldown_clear_after_a_room():
-    game = Game([Fighter(1, weapon=AXE), Fighter(0, 1, 1, 10)], dist=0, depth=1)
+    game = Game([Fighter(1, weapon=AXE), Fighter(0, 1, 1, SLAM)], dist=0, depth=1)
     game.f[0].give(BLEED, 5)
     game.f[0].give(RECHARGE, 5)
     game.act("m", FlatRng())
