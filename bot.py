@@ -148,6 +148,7 @@ class SewentyBot(commands.Bot):
         self.sync_commands_on_startup: bool = sync_commands_on_startup
 
         options.setdefault("intents", self.default_intents())
+        options.setdefault("member_cache_flags", discord.MemberCacheFlags.none())
         options.setdefault("allowed_mentions", self.default_allowed_mentions())
         options.setdefault("case_insensitive", True)
         options.setdefault("strip_after_prefix", True)
@@ -174,6 +175,9 @@ class SewentyBot(commands.Bot):
     @staticmethod
     def default_intents() -> discord.Intents:
         intents = discord.Intents.all()
+        # Nothing reads member lists or statuses, and caching them costs the most memory.
+        intents.members = False
+        intents.presences = False
         return intents
 
     @staticmethod
