@@ -5,7 +5,7 @@ import pytest
 
 from .effects import BLEED, DEBUFFS, EFFECTS, EXPOSED, MAX_TURNS, RECHARGE, STRONG, TIMERS, WARD, WEAK
 from .game import DEATHMATCH_TURN, ID_PATTERN, KINDS, PICKS, ROOM_HEAL, SKILL_COOLDOWN, Fighter, Game
-from .weapons import HERO_HP, PLAYER_WEAPONS, WEAPONS
+from .weapons import HERO_HP, LORE, PLAYER_WEAPONS, WEAPONS, find_weapon
 
 BOW, DAGGER, AXE, PICKAXE, DOOR, DICE, GUN, SATELLITE, FIRECRACKER = 1, 2, 3, 4, 6, 8, 10, 11, 12
 SLAM, SPEAR = 13, 15  # monster weapons that can leave Weak and Bleed
@@ -122,9 +122,29 @@ def test_dungeon_bonus_applies_only_in_dungeons(weapon, solo, damage):
     assert game.f[1].hp == 24 - damage
 
 
-def test_dungeon_bonus_is_shown_only_in_dungeons():
-    assert "in dungeons" in Game([Fighter(1), Fighter(0, 1)]).render()[0]
-    assert "in dungeons" not in Game([Fighter(1), Fighter(2)]).render()[0]
+@pytest.mark.parametrize("weapon", PLAYER_WEAPONS)
+def test_weapon_description_has_lore_and_rules(weapon):
+    arm = WEAPONS[weapon]
+    lore, rules = arm.describe()
+    assert LORE[arm.title] in lore
+    assert arm.passive.text in rules and arm.skill.name in rules
+    assert ("in dungeons" in rules) == bool(arm.delve)
+    assert len(arm.stats) <= 100  # shown as a dropdown description
+
+
+def test_weapon_description_explains_its_effects():
+    assert EFFECTS[EXPOSED].text in WEAPONS[BOW].describe()[1]
+    assert EFFECTS[BLEED].text not in WEAPONS[BOW].describe()[1]
+    assert all(EFFECTS[i].text in WEAPONS[DICE].describe()[1] for i in DEBUFFS)
+    assert not any(EFFECTS[i].text in WEAPONS[FIRECRACKER].describe()[1] for i in (BLEED, WEAK))
+
+
+@pytest.mark.parametrize(
+    "query, weapon",
+    [("axe", AXE), ("PICK", PICKAXE), (" bow ", BOW), ("cracker", FIRECRACKER), ("slam", None), ("", None)],
+)
+def test_find_weapon(query, weapon):
+    assert find_weapon(query) == weapon
 
 
 @pytest.mark.parametrize("hp, healed", [(10, ROOM_HEAL), (HERO_HP - 1, 1), (HERO_HP, 0)])

@@ -333,7 +333,7 @@ class Game:
         self.turn = hero.momentum = hero.guard = hero.stack = hero.timers = 0
         # The defeated monster's weapon slot holds the drop.
         foe.weapon = rng.choice([w for w in PLAYER_WEAPONS if w != hero.weapon])
-        log = f"🏆 Victory! +{loot} gold. Found {foe.arm.describe(solo=True)}"
+        log = f"🏆 Victory! +{loot} gold. Found **{foe.arm.name}**"
         heal = min(ROOM_HEAL, HERO_HP - hero.hp)
         if heal:
             hero.hp += heal
@@ -359,7 +359,7 @@ class Game:
             return "🧪 You drink a potion."
         if move == "w":
             hero.weapon, foe.weapon = foe.weapon, hero.weapon
-            return f"You equip {hero.arm.describe(solo=True)}"
+            return f"You equip **{hero.arm.name}**."
         log = [self.play(move, rng)]
         if self.solo and self.fighting:
             log.append(self.play(self.monster_move(rng), rng))
@@ -376,9 +376,7 @@ class Game:
         if self.over and self.picking:
             return ["The duel was called off."]
         if self.picking:
-            lines = [WEAPONS[i].describe(self.solo) for i in PLAYER_WEAPONS]
-            lines.append(f"\n{self.actor.name}, choose your weapon!")
-            return ["\n".join(lines)]
+            return [f"{self.actor.name}, choose your weapon!\n-# Use `/weapon` to see what each one does."]
 
         fighters = []
         active = set()

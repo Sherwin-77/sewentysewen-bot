@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from games.delve import ID_PATTERN, Fighter, Game
+from games.delve import ID_PATTERN, PLAYER_WEAPONS, WEAPONS, Fighter, Game, find_weapon
 from utils.component import DEFAULT_COMPONENT_COLOR, LayoutPage, TextBlock, populate_layout_container
 
 if TYPE_CHECKING:
@@ -130,6 +130,50 @@ def build_board(game: Game, log: str, *, escaped: bool = False) -> discord.ui.La
     return view
 
 
+class WeaponSelect(discord.ui.DynamicItem[discord.ui.Select[Any]], template=r"weapon:(?P<uid>[0-9]+)"):
+    """Dropdown to switch weapon descriptions. Only its owner's ID is saved, so the bot stores nothing."""
+
+    def __init__(self, uid: int, weapon: int = 0) -> None:
+        options = [
+            discord.SelectOption(label=WEAPONS[i].name, value=str(i), description=WEAPONS[i].stats, default=i == weapon)
+            for i in PLAYER_WEAPONS
+        ]
+        super().__init__(discord.ui.Select(custom_id=f"weapon:{uid}", options=options))
+        self.uid = uid
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction[Any],
+        item: discord.ui.Item[Any],
+        match: re.Match[str],
+        /,
+    ) -> WeaponSelect:
+        return cls(int(match["uid"]))
+
+    async def interaction_check(self, interaction: discord.Interaction[Any]) -> bool:
+        if interaction.user.id == self.uid:
+            return True
+        await interaction.response.send_message("Use `/weapon` to open your own list.", ephemeral=True)
+        return False
+
+    async def callback(self, interaction: discord.Interaction[Any]) -> None:
+        await interaction.response.edit_message(view=build_weapon_info(self.uid, int(self.item.values[0])))
+
+
+def build_weapon_info(uid: int, weapon: int) -> discord.ui.LayoutView:
+    """Describe one weapon, with a dropdown for user ``uid`` to switch to another."""
+    arm = WEAPONS[weapon]
+    container: discord.ui.Container[Any] = discord.ui.Container()
+    populate_layout_container(container, LayoutPage(f"### {arm.name}", tuple(map(TextBlock, arm.describe()))))
+    container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+    container.add_item(discord.ui.ActionRow(WeaponSelect(uid, weapon)))
+
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(container)
+    return view
+
+
 # endregion
 
 
@@ -143,10 +187,10 @@ class Delve(commands.Cog):
         self.bot = bot
 
     async def cog_load(self) -> None:
-        self.bot.add_dynamic_items(ActionButton)
+        self.bot.add_dynamic_items(ActionButton, WeaponSelect)
 
     async def cog_unload(self) -> None:
-        self.bot.remove_dynamic_items(ActionButton)
+        self.bot.remove_dynamic_items(ActionButton, WeaponSelect)
 
     @commands.hybrid_command(name="delve", description="Start a solo dungeon run.")
     @commands.cooldown(1, 3.0, commands.BucketType.user)
@@ -173,6 +217,25 @@ class Delve(commands.Cog):
             view=build_board(game, f"{ctx.author.mention} challenges {opponent.mention}! Picking a weapon accepts."),
             allowed_mentions=discord.AllowedMentions(users=[opponent]),
         )
+
+    @commands.hybrid_command(name="weapon", aliases=["weapons"], description="Show what each weapon does.")
+    @app_commands.describe(name="The weapon to show first.")
+    @commands.cooldown(1, 3.0, commands.BucketType.user)
+    async def weapon(self, ctx: SewentyContext, *, name: str | None = None) -> None:
+        """Show a weapon's stats, passive, skill and lore."""
+        weapon = find_weapon(name) if name else PLAYER_WEAPONS[0]
+        if weapon is None:
+            await ctx.error("There's no weapon with that name.")
+            return
+        await ctx.send(view=build_weapon_info(ctx.author.id, weapon))
+
+    # Autocomplete instead of fixed choices, so new weapons don't need a command sync.
+    @weapon.autocomplete("name")
+    async def weapon_autocomplete(
+        self, interaction: discord.Interaction[Any], current: str
+    ) -> list[app_commands.Choice[str]]:
+        names = [WEAPONS[i].title for i in PLAYER_WEAPONS]
+        return [app_commands.Choice(name=x, value=x) for x in names if current.lower() in x.lower()][:25]
 
 
 # endregion

@@ -1,5 +1,5 @@
 from .game import ID_PATTERN, Fighter, Game
-from .weapons import HERO_HP, PLAYER_WEAPONS, WEAPONS, Weapon
+from .weapons import HERO_HP, PLAYER_WEAPONS, WEAPONS, Weapon, find_weapon
 
 __all__ = [
     "Fighter",
@@ -9,4 +9,5 @@ __all__ = [
     "PLAYER_WEAPONS",
     "WEAPONS",
     "Weapon",
+    "find_weapon",
 ]
